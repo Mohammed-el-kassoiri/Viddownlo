@@ -116,7 +116,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 }
             } catch (cancelled: CancellationException) {
                 FFmpegKit.cancel()
-                activeDownloadId?.let(downloadManager::remove)
+                activeDownloadId?.let { downloadManager.remove(it) }
                 activeDownloadId = null
                 _state.value = _state.value.copy(
                     isBusy = false,
@@ -125,7 +125,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 )
                 throw cancelled
             } catch (exception: Exception) {
-                activeDownloadId?.let(downloadManager::remove)
+                activeDownloadId?.let { downloadManager.remove(it) }
                 activeDownloadId = null
                 _state.value = _state.value.copy(
                     isBusy = false,
@@ -138,7 +138,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelDownload() {
         if (!_state.value.isBusy) return
-        activeDownloadId?.let(downloadManager::remove)
+        activeDownloadId?.let { downloadManager.remove(it) }
         downloadJob?.cancel()
     }
 
@@ -219,7 +219,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             )
-            if (completion.await()?.isSuccess != true) {
+            if (completion.await()?.let { ReturnCode.isSuccess(it) } != true) {
                 error("فشل التحويل؛ قد لا يتضمن إصدار FFmpeg ترميز libmp3lame")
             }
             saveMp3(cacheOutput, sourceName.substringBeforeLast('.') + ".mp3")
