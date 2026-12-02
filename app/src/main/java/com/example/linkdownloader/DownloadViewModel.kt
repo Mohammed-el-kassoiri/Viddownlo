@@ -248,7 +248,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             ),
             { completed ->
                 if (continuation.isActive) {
-                    continuation.resume(ReturnCode.isSuccess(completed.returnCode))
+                    val returnCode = completed.returnCode
+                    continuation.resume(returnCode != null && ReturnCode.isSuccess(returnCode))
                 }
             },
             null,
