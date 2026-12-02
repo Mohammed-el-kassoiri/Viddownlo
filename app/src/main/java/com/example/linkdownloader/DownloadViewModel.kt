@@ -147,7 +147,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelDownload() {
-        downloadId?.let(downloadManager::remove)
+        downloadId?.let { downloadManager.remove(it) }
         downloadJob?.cancel()
         downloadJob = null
         _uiState.update {
