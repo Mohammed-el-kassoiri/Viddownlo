@@ -12,6 +12,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
+import dev.ffmpegkit_maintained.ytdlp.DownloadProgressCallback
+import dev.ffmpegkit_maintained.ytdlp.YtDlp
+import dev.ffmpegkit_maintained.ytdlp.YtDlpRequest
 import java.io.File
 import java.net.URI
 import kotlinx.coroutines.CancellationException
@@ -27,14 +30,15 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.util.concurrent.Future
 import kotlin.coroutines.resume
 
 enum class OutputFormat { MP4, MP3 }
 
-enum class Quality(val bitrate: Int?) {
-    HIGH(320),
-    MEDIUM(null),
-    LOW(128);
+enum class Quality(val bitrate: Int?, val maxHeight: Int) {
+    HIGH(320, 1080),
+    MEDIUM(null, 720),
+    LOW(128, 480);
 
     fun label(format: OutputFormat): String = when {
         format == OutputFormat.MP3 && this == HIGH -> "320kbps"
@@ -66,6 +70,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<DownloadUiState> = _uiState.asStateFlow()
     private var downloadJob: Job? = null
     private var downloadId: Long? = null
+    @Volatile
+    private var ytDlpFuture: Future<*>? = null
 
     fun updateUrl(url: String) = _uiState.update { it.copy(url = url) }
 
@@ -89,15 +95,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val scheme = parsed?.scheme?.lowercase()
         val host = parsed?.host?.lowercase()?.trimEnd('.')
         if (scheme !in setOf("http", "https") || host.isNullOrBlank()) {
-            showError("يرجى إدخال رابط مباشر صالح يبدأ بـ http أو https.")
-            return
-        }
-        if (
-            host == "youtu.be" || host == "youtube.com" ||
-            host.endsWith(".youtube.com") || host == "youtube-nocookie.com" ||
-            host.endsWith(".youtube-nocookie.com")
-        ) {
-            showError("هذا رابط صفحة فيديو وليس رابط ملف مباشر. أدخل رابط الملف المباشر.")
+            showError("يرجى إدخال رابط صالح يبدأ بـ http أو https.")
             return
         }
 
@@ -107,29 +105,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
         downloadJob = viewModelScope.launch {
             try {
-                val request = DownloadManager.Request(Uri.parse(url))
-                    .setTitle("محمّل الروابط")
-                    .setDescription("جارٍ تنزيل الملف")
-                    .setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                    )
-                    .setDestinationInExternalPublicDir(
-                        Environment.DIRECTORY_DOWNLOADS,
-                        suggestedFileName(url)
-                    )
-                val id = downloadManager.enqueue(request)
-                downloadId = id
-                val downloadedUri = awaitDownload(id)
-                if (initialState.format == OutputFormat.MP4) {
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            progress = 1f,
-                            statusMessage = "اكتمل التحميل بنجاح."
-                        )
-                    }
+                if (isYouTubeUrl(host)) {
+                    downloadYouTube(url, initialState)
                 } else {
-                    convertToMp3(downloadedUri, id, initialState.quality.bitrate ?: 320)
+                    downloadDirectFile(url, initialState)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -137,23 +116,139 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
-                        statusMessage = "حدث خطأ أثناء العملية: ${error.message ?: "يرجى المحاولة مجدداً."}"
+                        statusMessage =
+                            "حدث خطأ أثناء العملية: ${error.cause?.message ?: error.message ?: "يرجى المحاولة مجدداً."}"
                     )
                 }
             } finally {
                 downloadId = null
+                ytDlpFuture = null
             }
         }
     }
 
     fun cancelDownload() {
-        downloadId?.let { downloadManager.remove(it) }
         downloadJob?.cancel()
+        downloadId?.let { downloadManager.remove(it) }
+        ytDlpFuture?.cancel(true)
         downloadJob = null
         _uiState.update {
             it.copy(isBusy = false, statusMessage = "تم إلغاء العملية.")
         }
     }
+
+    private suspend fun downloadDirectFile(url: String, initialState: DownloadUiState) {
+        val request = DownloadManager.Request(Uri.parse(url))
+            .setTitle("محمّل الروابط")
+            .setDescription("جارٍ تنزيل الملف")
+            .setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+            )
+            .setDestinationInExternalPublicDir(
+                Environment.DIRECTORY_DOWNLOADS,
+                suggestedFileName(url)
+            )
+        val id = downloadManager.enqueue(request)
+        downloadId = id
+        val downloadedUri = awaitDownload(id)
+        if (initialState.format == OutputFormat.MP4) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    progress = 1f,
+                    statusMessage = "اكتمل التحميل بنجاح."
+                )
+            }
+        } else {
+            convertToMp3(
+                downloadedUri,
+                id,
+                initialState.quality.bitrate ?: 320,
+                suggestedFileName(url).substringBeforeLast('.') + ".mp3"
+            )
+        }
+    }
+
+    private suspend fun downloadYouTube(url: String, initialState: DownloadUiState) {
+        val context = getApplication<Application>()
+        val outputPrefix = "youtube-${System.currentTimeMillis()}"
+        val outputTemplate =
+            File(context.cacheDir, "$outputPrefix-%(title).80B [%(id)s].%(ext)s")
+        try {
+            val quality = initialState.quality
+            val formatSelector = if (initialState.format == OutputFormat.MP3) {
+                "bestaudio[ext=m4a]/bestaudio"
+            } else {
+                "best[height<=${quality.maxHeight}][ext=mp4][acodec!=none]" +
+                    "/best[height<=${quality.maxHeight}][acodec!=none]/best[acodec!=none]/best"
+            }
+            setStatus("جارٍ تنزيل الفيديو من YouTube…")
+            val response = withContext(Dispatchers.IO) {
+                YtDlp.init(context)
+                val request = YtDlpRequest(url)
+                    .setOutputTemplate(outputTemplate.absolutePath)
+                    .addOption("--no-playlist")
+                    .addOption("-f", formatSelector)
+                val future = YtDlp.executeAsync(
+                    request,
+                    DownloadProgressCallback { progress, _, _ ->
+                        if (downloadJob?.isActive == true) {
+                            setProgress(progress / 100f)
+                            setStatus("جارٍ تنزيل الفيديو من YouTube…")
+                        }
+                    }
+                )
+                ytDlpFuture = future
+                if (downloadJob?.isActive != true) future.cancel(true)
+                future.get()
+            }
+            if (!response.isSuccess) {
+                error("فشل تنزيل الفيديو من YouTube (رمز الخطأ ${response.exitCode}).")
+            }
+            val source = context.cacheDir.listFiles()
+                ?.firstOrNull {
+                    it.name.startsWith("$outputPrefix-") &&
+                        !it.name.endsWith(".part") &&
+                        it.isFile
+                }
+                ?: error("اكتمل التنزيل لكن تعذّر العثور على الملف الناتج.")
+            if (initialState.format == OutputFormat.MP3) {
+                convertFileToMp3(
+                    context,
+                    source,
+                    source.name.substringBeforeLast('.') + ".mp3",
+                    quality.bitrate ?: 320
+                )
+            } else {
+                saveDownloadedMedia(
+                    context,
+                    source,
+                    source.name.removePrefix("$outputPrefix-"),
+                    if (source.extension.equals("mp4", ignoreCase = true)) {
+                        "video/mp4"
+                    } else {
+                        "video/webm"
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = 1f,
+                        statusMessage = "اكتمل تنزيل الفيديو وحفظه."
+                    )
+                }
+            }
+        } finally {
+            context.cacheDir.listFiles()
+                ?.filter { it.name.startsWith("$outputPrefix-") }
+                ?.forEach { it.delete() }
+        }
+    }
+
+    private fun isYouTubeUrl(host: String): Boolean =
+        host == "youtu.be" || host == "youtube.com" ||
+            host.endsWith(".youtube.com") || host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
 
     private suspend fun awaitDownload(id: Long): Uri {
         while (true) {
@@ -189,11 +284,15 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private suspend fun convertToMp3(inputUri: Uri, id: Long, bitrate: Int) {
+    private suspend fun convertToMp3(
+        inputUri: Uri,
+        id: Long,
+        bitrate: Int,
+        outputFileName: String
+    ) {
         setStatus("جارٍ تجهيز الملف للتحويل…")
         val context = getApplication<Application>()
         val input = File(context.cacheDir, "source-$id.mp4")
-        val output = File(context.cacheDir, "converted-$id.mp3")
         try {
             withContext(Dispatchers.IO) {
                 context.contentResolver.openInputStream(inputUri).use { stream ->
@@ -201,6 +300,21 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     input.outputStream().use(stream::copyTo)
                 }
             }
+            convertFileToMp3(context, input, outputFileName, bitrate)
+        } finally {
+            input.delete()
+        }
+        downloadManager.remove(id)
+    }
+
+    private suspend fun convertFileToMp3(
+        context: Context,
+        input: File,
+        outputFileName: String,
+        bitrate: Int
+    ) {
+        val output = File(context.cacheDir, "converted-${System.currentTimeMillis()}.mp3")
+        try {
             val durationMs = withContext(Dispatchers.IO) {
                 MediaMetadataRetriever().run {
                     try {
@@ -220,8 +334,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     "فشل تحويل الملف إلى MP3؛ قد يفتقر إصدار FFmpeg إلى دعم libmp3lame."
                 )
             }
-            saveMp3(context, output, suggestedFileName(_uiState.value.url).substringBeforeLast('.') + ".mp3")
-            downloadManager.remove(id)
+            saveDownloadedMedia(context, output, outputFileName, "audio/mpeg")
             _uiState.update {
                 it.copy(
                     isBusy = false,
@@ -230,7 +343,6 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 )
             }
         } finally {
-            input.delete()
             output.delete()
         }
     }
@@ -264,12 +376,17 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         continuation.invokeOnCancellation { FFmpegKit.cancel(session.sessionId) }
     }
 
-    private suspend fun saveMp3(context: Context, source: File, fileName: String) {
+    private suspend fun saveDownloadedMedia(
+        context: Context,
+        source: File,
+        fileName: String,
+        mimeType: String
+    ) {
         withContext(Dispatchers.IO) {
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg")
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = requireNotNull(
@@ -277,7 +394,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                         MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
                         values
                     )
-                ) { "تعذّر حفظ ملف MP3." }
+                ) { "تعذّر حفظ الملف." }
                 try {
                     context.contentResolver.openOutputStream(uri).use { output ->
                         requireNotNull(output) { "تعذّر فتح ملف MP3 للحفظ." }
@@ -285,7 +402,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     }
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    context.contentResolver.update(uri, values, null, null)
+                    check(context.contentResolver.update(uri, values, null, null) > 0) {
+                        "تعذّر إكمال حفظ الملف."
+                    }
                 } catch (error: Exception) {
                     context.contentResolver.delete(uri, null, null)
                     throw error
@@ -299,7 +418,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 MediaScannerConnection.scanFile(
                     context,
                     arrayOf(destination.absolutePath),
-                    arrayOf("audio/mpeg"),
+                    arrayOf(mimeType),
                     null
                 )
             }

@@ -19,7 +19,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -98,7 +97,7 @@ private fun DownloadScreen(downloadViewModel: DownloadViewModel = viewModel()) {
                 value = state.url,
                 onValueChange = downloadViewModel::updateUrl,
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("رابط الملف المباشر") },
+                label = { Text("رابط ملف مباشر أو فيديو YouTube") },
                 placeholder = { Text("https://example.com/file.mp4") },
                 singleLine = true,
                 trailingIcon = {
@@ -159,9 +158,9 @@ private fun DownloadScreen(downloadViewModel: DownloadViewModel = viewModel()) {
             }
             Text(
                 if (state.format == OutputFormat.MP4) {
-                    "روابط الملفات المباشرة لا تغيّر جودة الملف؛ سيتم حفظ الملف كما هو."
+                    "الروابط المباشرة تُحفظ كما هي. لفيديوهات YouTube يُنزّل التطبيق أفضل صيغة متاحة ضمن الجودة المحددة."
                 } else {
-                    "يحدد هذا الخيار معدل بت ملف MP3 الناتج."
+                    "يحدد هذا الخيار معدل بت ملف MP3 الناتج من الرابط المباشر أو فيديو YouTube."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
