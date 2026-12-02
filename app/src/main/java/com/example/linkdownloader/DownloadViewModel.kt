@@ -219,7 +219,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             )
-            if (!completion.await()?.isSuccess) {
+            if (completion.await()?.isSuccess != true) {
                 error("فشل التحويل؛ قد لا يتضمن إصدار FFmpeg ترميز libmp3lame")
             }
             saveMp3(cacheOutput, sourceName.substringBeforeLast('.') + ".mp3")
