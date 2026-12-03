@@ -113,11 +113,16 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                val http403Detail = http403Message(error)
+                val message = if (isYouTubeUrl(host) && http403Detail != null) {
+                    "تعذّر التنزيل: $http403Detail. أُعيدت المحاولة بصيغة بديلة؛ قد يكون الفيديو مقيداً أو يتطلب تسجيل الدخول."
+                } else {
+                    "حدث خطأ أثناء العملية: ${error.cause?.message ?: error.message ?: "يرجى المحاولة مجدداً."}"
+                }
                 _uiState.update {
                     it.copy(
                         isBusy = false,
-                        statusMessage =
-                            "حدث خطأ أثناء العملية: ${error.cause?.message ?: error.message ?: "يرجى المحاولة مجدداً."}"
+                        statusMessage = message
                     )
                 }
             } finally {
@@ -172,70 +177,83 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private suspend fun downloadYouTube(url: String, initialState: DownloadUiState) {
         val context = getApplication<Application>()
         val outputPrefix = "youtube-${System.currentTimeMillis()}"
-        val outputTemplate =
-            File(context.cacheDir, "$outputPrefix-%(title).80B [%(id)s].%(ext)s")
         try {
             val quality = initialState.quality
-            val formatSelector = if (initialState.format == OutputFormat.MP3) {
-                "bestaudio[ext=m4a]/bestaudio"
-            } else {
-                "best[height<=${quality.maxHeight}][ext=mp4][acodec!=none]" +
-                    "/best[height<=${quality.maxHeight}][acodec!=none]/best[acodec!=none]/best"
-            }
-            setStatus("جارٍ تنزيل الفيديو من YouTube…")
-            val response = withContext(Dispatchers.IO) {
-                YtDlp.init(context)
-                val request = YtDlpRequest(url)
-                    .setOutputTemplate(outputTemplate.absolutePath)
-                    .addOption("--no-playlist")
-                    .addOption("-f", formatSelector)
-                val future = YtDlp.executeAsync(
-                    request,
-                    DownloadProgressCallback { progress, _, _ ->
-                        if (downloadJob?.isActive == true) {
-                            setProgress(progress / 100f)
-                            setStatus("جارٍ تنزيل الفيديو من YouTube…")
+            val formatSelectors = youtubeFormatSelectors(
+                audioOnly = initialState.format == OutputFormat.MP3,
+                maxHeight = quality.maxHeight
+            )
+            var attempt = 0
+            while (true) {
+                val attemptPrefix = "$outputPrefix-$attempt"
+                val outputTemplate =
+                    File(context.cacheDir, "$attemptPrefix-%(title).80B [%(id)s].%(ext)s")
+                val formatSelector = formatSelectors[attempt]
+                try {
+                    setStatus("جارٍ تنزيل الفيديو من YouTube…")
+                    val response = withContext(Dispatchers.IO) {
+                        YtDlp.init(context)
+                        val request = YtDlpRequest(url)
+                            .setOutputTemplate(outputTemplate.absolutePath)
+                            .addOption("--no-playlist")
+                            .addOption("-f", formatSelector)
+                        val future = YtDlp.executeAsync(
+                            request,
+                            DownloadProgressCallback { progress, _, _ ->
+                                if (downloadJob?.isActive == true) {
+                                    setProgress(progress / 100f)
+                                    setStatus("جارٍ تنزيل الفيديو من YouTube…")
+                                }
+                            }
+                        )
+                        ytDlpFuture = future
+                        if (downloadJob?.isActive != true) future.cancel(true)
+                        future.get()
+                    }
+                    if (!response.isSuccess) {
+                        error(ytDlpFailureMessage(response.exitCode, response.errorOutput))
+                    }
+                    val source = context.cacheDir.listFiles()
+                        ?.firstOrNull {
+                            it.name.startsWith("$attemptPrefix-") &&
+                                !it.name.endsWith(".part") &&
+                                it.isFile
+                        }
+                        ?: error("اكتمل التنزيل لكن تعذّر العثور على الملف الناتج.")
+                    if (initialState.format == OutputFormat.MP3) {
+                        convertFileToMp3(
+                            context,
+                            source,
+                            source.name.substringBeforeLast('.') + ".mp3",
+                            quality.bitrate ?: 320
+                        )
+                    } else {
+                        saveDownloadedMedia(
+                            context,
+                            source,
+                            source.name.removePrefix("$attemptPrefix-"),
+                            if (source.extension.equals("mp4", ignoreCase = true)) {
+                                "video/mp4"
+                            } else {
+                                "video/webm"
+                            }
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                progress = 1f,
+                                statusMessage = "اكتمل تنزيل الفيديو وحفظه."
+                            )
                         }
                     }
-                )
-                ytDlpFuture = future
-                if (downloadJob?.isActive != true) future.cancel(true)
-                future.get()
-            }
-            if (!response.isSuccess) {
-                error("فشل تنزيل الفيديو من YouTube (رمز الخطأ ${response.exitCode}).")
-            }
-            val source = context.cacheDir.listFiles()
-                ?.firstOrNull {
-                    it.name.startsWith("$outputPrefix-") &&
-                        !it.name.endsWith(".part") &&
-                        it.isFile
-                }
-                ?: error("اكتمل التنزيل لكن تعذّر العثور على الملف الناتج.")
-            if (initialState.format == OutputFormat.MP3) {
-                convertFileToMp3(
-                    context,
-                    source,
-                    source.name.substringBeforeLast('.') + ".mp3",
-                    quality.bitrate ?: 320
-                )
-            } else {
-                saveDownloadedMedia(
-                    context,
-                    source,
-                    source.name.removePrefix("$outputPrefix-"),
-                    if (source.extension.equals("mp4", ignoreCase = true)) {
-                        "video/mp4"
+                    return
+                } catch (error: Exception) {
+                    if (attempt == 0 && http403Message(error) != null) {
+                        attempt++
+                        setStatus("رفض YouTube الصيغة الأولى؛ جارٍ تحديث الرابط وتجربة صيغة بديلة…")
                     } else {
-                        "video/webm"
+                        throw error
                     }
-                )
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        progress = 1f,
-                        statusMessage = "اكتمل تنزيل الفيديو وحفظه."
-                    )
                 }
             }
         } finally {
